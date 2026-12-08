@@ -1,0 +1,9 @@
+{
+  "t_sample": 1.0,
+  "f_sample": 1000.0,
+  "voltage_ranges": [5, 5, 5, 5, 5, 5, 5, 5],
+  "sync_mode": 0,
+  "oversampling_factor": 2,
+  "trigger": false,
+  "trigg_level": 0.0
+}

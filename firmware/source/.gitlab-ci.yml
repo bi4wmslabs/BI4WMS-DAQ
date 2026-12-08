@@ -1,0 +1,155 @@
+variables:
+  FIRMWARE_IMAGE: "espressif/idf:release-v6.0"
+
+stages: [build, package, release]
+
+.firmware_build:
+  stage: build
+  image: $FIRMWARE_IMAGE
+  script:
+    - set -euo pipefail
+    - idf.py -DOASIS_HARDWARE_VARIANT=${VARIANT} reconfigure build
+    - VERSION="${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}"
+    - OUT="$CI_PROJECT_DIR/release/${VARIANT_LOWER}"
+    - mkdir -p "$OUT"
+    - cp build/firmware.bin "$OUT/firmware.bin"
+    - cp build/bootloader/bootloader.bin "$OUT/bootloader.bin"
+    - cp build/partition_table/partition-table.bin "$OUT/partition-table.bin"
+    - cp build/ota_data_initial.bin "$OUT/ota_data_initial.bin"
+    - cp build/flash_args "$OUT/flash_args.txt"
+    - cp build/flasher_args.json "$OUT/flasher_args.json"
+    - |
+      python3 - <<'PY'
+      import json
+      import os
+      import pathlib
+
+      variant_lower = os.environ["VARIANT_LOWER"]
+      out = pathlib.Path("release") / variant_lower
+      json_path = out / "flasher_args.json"
+      data = json.loads(json_path.read_text(encoding="utf-8"))
+      data["flash_files"] = {
+          "0x0": "bootloader.bin",
+          "0x8000": "partition-table.bin",
+          "0xf000": "ota_data_initial.bin",
+          "0x20000": "firmware.bin",
+      }
+      data["bootloader"]["file"] = "bootloader.bin"
+      data["partition-table"]["file"] = "partition-table.bin"
+      data["otadata"]["file"] = "ota_data_initial.bin"
+      data["app"]["file"] = "firmware.bin"
+      if "extra_esptool_args" in data:
+          for key in ("after", "before"):
+              if key in data["extra_esptool_args"]:
+                  data["extra_esptool_args"][key] = data["extra_esptool_args"][key].replace("-", "_")
+      if "write_flash_args" in data:
+          data["write_flash_args"] = [
+              ("--" + arg[2:].replace("-", "_")) if arg.startswith("--") else arg
+              for arg in data["write_flash_args"]
+          ]
+      json_path.write_text(json.dumps(data, indent=4) + "\n", encoding="utf-8")
+
+      flash_args_path = out / "flash_args.txt"
+      lines = [
+          "--flash-mode dio --flash-freq 80m --flash-size 8MB",
+          "0x0 bootloader.bin",
+          "0x8000 partition-table.bin",
+          "0xf000 ota_data_initial.bin",
+          "0x20000 firmware.bin",
+      ]
+      flash_args_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+      PY
+  artifacts:
+    paths:
+      - release/${VARIANT_LOWER}/
+    when: always
+    expire_in: 'never'
+
+FirmwareBuild_ERIS:
+  extends: .firmware_build
+  variables:
+    VARIANT: ERIS
+    VARIANT_LOWER: eris
+  artifacts:
+    name: "oasis-eris-firmware-${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}"
+
+FirmwareBuild_UROS:
+  extends: .firmware_build
+  variables:
+    VARIANT: UROS
+    VARIANT_LOWER: uros
+  artifacts:
+    name: "oasis-uros-firmware-${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}"
+
+.firmware_package:
+  stage: package
+  image: alpine:3.20
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/'
+    - when: manual
+  before_script:
+    - apk add --no-progress zip
+  script:
+    - set -euo pipefail
+    - VERSION="${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}"
+    - cd "release/${VARIANT_LOWER}"
+    - zip -r "OASIS_${VARIANT}_Firmware_${VERSION}.zip" .
+  artifacts:
+    paths:
+      - release/${VARIANT_LOWER}/
+    when: always
+    expire_in: 'never'
+
+FirmwarePackage_ERIS:
+  extends: .firmware_package
+  needs: ["FirmwareBuild_ERIS"]
+  variables:
+    VARIANT: ERIS
+    VARIANT_LOWER: eris
+  artifacts:
+    name: "oasis-eris-firmware-${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}-package"
+
+FirmwarePackage_UROS:
+  extends: .firmware_package
+  needs: ["FirmwareBuild_UROS"]
+  variables:
+    VARIANT: UROS
+    VARIANT_LOWER: uros
+  artifacts:
+    name: "oasis-uros-firmware-${CI_COMMIT_TAG:-${CI_COMMIT_REF_SLUG}}-package"
+
+ReleaseOnTag:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  needs:
+    - job: FirmwarePackage_ERIS
+      artifacts: true
+    - job: FirmwarePackage_UROS
+      artifacts: true
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/'
+  script:
+    - echo "Creating GitLab Release for $CI_COMMIT_TAG"
+    - |
+      cat > release-notes.md <<EOF
+      ESP-IDF firmware release for \`${CI_COMMIT_TAG}\`.
+
+      Included assets per board variant (ERIS, UROS):
+      - Plain \`firmware.bin\` OTA payload for MSC drag-and-drop updates
+      - Firmware ZIP bundle with all flash files
+      - Bootloader, partition table, and OTA data binaries
+      - Flash argument files
+      EOF
+    - cat release-notes.md
+  release:
+    name: "OASIS Firmware ${CI_COMMIT_TAG}"
+    tag_name: "${CI_COMMIT_TAG}"
+    description: ./release-notes.md
+    assets:
+      links:
+        - name: "OASIS_ERIS_Firmware_${CI_COMMIT_TAG}.zip"
+          url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/raw/release/eris/OASIS_ERIS_Firmware_${CI_COMMIT_TAG}.zip?job=FirmwarePackage_ERIS"
+          link_type: package
+        - name: "OASIS_UROS_Firmware_${CI_COMMIT_TAG}.zip"
+          url: "${CI_PROJECT_URL}/-/jobs/artifacts/${CI_COMMIT_TAG}/raw/release/uros/OASIS_UROS_Firmware_${CI_COMMIT_TAG}.zip?job=FirmwarePackage_UROS"
+          link_type: package

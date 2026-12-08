@@ -1,0 +1,17 @@
+# OS files
+*.DS_Store
+thumbs.db
+
+# Python .venv
+.venv/
+
+# Python cache
+**/__pycache__/*
+
+# VSCode
+.vscode/
+
+# Build files
+dist/
+build/
+*.egg-info

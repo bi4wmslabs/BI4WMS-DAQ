@@ -1,0 +1,19 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+build/
+dist/
+*.spec
+
+# ESP-IDF local build artifacts (source archives are provided as zip)
+firmware/source/build/
+firmware/source/sdkconfig.local

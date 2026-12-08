@@ -1,0 +1,11 @@
+**/build/*
+/managed_components/
+!/managed_components/espressif__esp_tinyusb/
+!/managed_components/espressif__esp_tinyusb/**
+!/managed_components/espressif__tinyusb/
+!/managed_components/espressif__tinyusb/**
+!/managed_components/espressif__led_strip/
+!/managed_components/espressif__led_strip/**
+sdkconfig.old
+tools/.factory-flasher-venv/
+**/dist/*

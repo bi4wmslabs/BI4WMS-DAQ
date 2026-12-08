@@ -1,0 +1,69 @@
+[build-system]
+requires = ["setuptools>=61", "setuptools-scm"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oasis-gui"
+dynamic = ["version"]
+description = "GUI for the Open Acquisition System for IEPE Sensors (OASIS)"
+readme = "README.md"
+authors = [
+    {name = "Johannes Maierhofer", email = "j.maierhofer@tum.de"},
+    {name = "Oliver Zobel", email = "oliver.zobel@tum.de"},
+]
+dependencies = [
+    "oasis-api>=4.0.0b1,<5",
+    "pyserial",
+    "numpy",
+    "pyqt6",
+    "pyqtgraph",
+    "h5py",
+]
+requires-python = ">=3.13"
+
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: User Interfaces",
+]
+
+[project.urls]
+Homepage = "https://gitlab.com/oasis-acquisition/oasis-gui"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+oasis_gui = ["ui/resources/**/*"]
+
+[tool.setuptools_scm]
+version_scheme = "post-release"
+local_scheme = "node-and-date"
+fallback_version = "0.0.0"
+
+[project.scripts]
+oasis-gui = "oasis_gui.main:main"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["oasis_gui"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+pythonpath = ["src"]
