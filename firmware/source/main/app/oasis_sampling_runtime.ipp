@@ -98,6 +98,39 @@ void IRAM_ATTR GpioIsr(void*) {
   RetrieveAdcSample();
 }
 
+// TCP live waveform tap. Read-only copy of one freshly sampled 18-byte frame
+// into the static stream buffer at a fixed integer decimation. No allocation,
+// no FPU, no blocking - safe to call from the BUSY ISR. The SD writer path is
+// completely independent. If the previous frame has not been drained yet the
+// new one is dropped (live preview prefers freshness over completeness).
+inline void IRAM_ATTR TapTcpStreamSample(const uint8_t* src) {
+  if (!g_tcp_stream_active) {
+    return;
+  }
+  g_tcp_stream_raw_counter = g_tcp_stream_raw_counter + 1;
+  if (g_tcp_stream_raw_counter < g_tcp_stream_decim) {
+    return;
+  }
+  g_tcp_stream_raw_counter = 0;
+  uint8_t* dst =
+      (((g_tcp_stream_page & 1) != 0) ? g_tcp_stream_cache_a : g_tcp_stream_cache_b) +
+      (g_tcp_stream_index * kBytesPerSample);
+  for (int b = 0; b < kBytesPerSample; ++b) {
+    dst[b] = src[b];
+  }
+  g_tcp_stream_index = g_tcp_stream_index + 1;
+  if (g_tcp_stream_index >= g_tcp_stream_points_per_frame) {
+    if (g_tcp_stream_packet_to_send) {
+      g_tcp_stream_index = 0;  // sender not ready: drop this frame
+    } else {
+      g_tcp_stream_packet_len = g_tcp_stream_index * kBytesPerSample;
+      g_tcp_stream_packet_to_send = true;
+      g_tcp_stream_index = 0;
+      g_tcp_stream_page = g_tcp_stream_page + 1;
+    }
+  }
+}
+
 void IRAM_ATTR RetrieveAdcSample() {
   if (g_live_stream_active) {
     uint8_t* live_dst =
@@ -184,6 +217,7 @@ void IRAM_ATTR RetrieveAdcSample() {
       for (int i = 0; i < kBytesPerSample; ++i) {
         dst[i] = pre_dst[i];
       }
+      TapTcpStreamSample(dst);
       ++g_cache_index;
       g_sample_count = g_sample_count + 1;
     } else {
@@ -194,6 +228,7 @@ void IRAM_ATTR RetrieveAdcSample() {
         (((g_cache_page & 1) != 0) ? g_oasis_cache_a : g_oasis_cache_b) +
         (g_cache_index * kBytesPerSample);
     g_channel_overload_mask |= ReadAdcSample18(dst);
+    TapTcpStreamSample(dst);
 
     if (g_drop_first_sample_pending) {
       g_drop_first_sample_pending = false;
@@ -265,6 +300,9 @@ void SdWriterTask(void*) {
   const std::string path = BuildSdPath(g_sample_filename, ".OASISraw");
   FILE* file = std::fopen(path.c_str(), "wb");
   if (file == nullptr) {
+    g_sd_writer_errno = errno;
+    SerialPrintf("[OASIS] SD writer: fopen failed for '%s' (errno %d).\r\n",
+                 path.c_str(), g_sd_writer_errno);
     g_fault_sd = true;
     g_packet_to_write.store(false, std::memory_order_release);
     g_write_last_packet.store(false, std::memory_order_release);
@@ -273,6 +311,7 @@ void SdWriterTask(void*) {
     vTaskDelete(nullptr);
     return;
   }
+  g_sd_writer_errno = 0;
 
   g_sd_writer_ready = true;
 
@@ -369,6 +408,52 @@ void LiveSenderTask(void*) {
   vTaskDelete(nullptr);
 }
 
+// Push binary waveform frames to the active TCP client while sampling runs.
+// Frame layout (little endian):
+//   magic[4]='O','S','L','V' | n(uint16) | decim(uint16) | fs(float32) | seq(uint32)
+//   payload = n * 18 bytes (same packed 8ch x 18-bit layout as .OASISraw)
+// The header is sent as raw bytes; the framing is self-describing so the host
+// can resynchronise after any dropped frame. Serialises all writes to the
+// shared socket through g_tcp_stream_send_mutex.
+void TcpStreamSenderTask(void*) {
+  while (g_tcp_stream_active || g_tcp_stream_packet_to_send) {
+    if (g_tcp_stream_packet_to_send) {
+      const int send_page = g_tcp_stream_page - 1;
+      uint8_t* buffer = (send_page % 2) != 0 ? g_tcp_stream_cache_a : g_tcp_stream_cache_b;
+      int length_bytes = g_tcp_stream_packet_len;
+      if (length_bytes > kStreamMaxPointsPerFrame * kBytesPerSample) {
+        length_bytes = kStreamMaxPointsPerFrame * kBytesPerSample;
+      }
+      const int n_points = length_bytes / kBytesPerSample;
+      const float effective_fs = g_f_sample / static_cast<float>(g_tcp_stream_decim);
+      const uint32_t seq = g_tcp_stream_seq;
+      g_tcp_stream_seq = g_tcp_stream_seq + 1;
+
+      const int fd = g_tcp_active_client_fd.load(std::memory_order_acquire);
+      if (fd >= 0 && g_tcp_stream_send_mutex != nullptr) {
+        xSemaphoreTake(g_tcp_stream_send_mutex, portMAX_DELAY);
+        uint8_t header[kStreamHeaderBytes];
+        header[0] = kStreamMagic0;
+        header[1] = kStreamMagic1;
+        header[2] = kStreamMagic2;
+        header[3] = kStreamMagic3;
+        const uint16_t n16 = static_cast<uint16_t>(n_points);
+        const uint16_t d16 = static_cast<uint16_t>(g_tcp_stream_decim);
+        std::memcpy(header + 4, &n16, sizeof(n16));
+        std::memcpy(header + 6, &d16, sizeof(d16));
+        std::memcpy(header + 8, &effective_fs, sizeof(effective_fs));
+        std::memcpy(header + 12, &seq, sizeof(seq));
+        SendSocketAll(fd, header, sizeof(header));
+        SendSocketAll(fd, buffer, static_cast<size_t>(length_bytes));
+        xSemaphoreGive(g_tcp_stream_send_mutex);
+      }
+      g_tcp_stream_packet_to_send = false;
+    }
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  vTaskDelete(nullptr);
+}
+
 void AbortAndFinalizeWriter() {
   if (g_sd_writer_task == nullptr) {
     return;
@@ -454,9 +539,16 @@ void OASIS_Sample(bool drive_convst_pwm) {
   }
 
   g_sd_writer_ready = false;
-  if (xTaskCreatePinnedToCore(SdWriterTask, "SDWriterTask", 8192, nullptr, 5, &g_sd_writer_task,
-                              0) != pdPASS) {
-    g_sd_writer_task = nullptr;
+  g_sd_writer_errno = 0;
+  // Static creation: no heap allocation, immune to runtime heap fragmentation
+  // caused by the always-on HTTP/TCP/WiFi tasks on this PSRAM-less board.
+  g_sd_writer_task = xTaskCreateStaticPinnedToCore(
+      SdWriterTask, "SDWriterTask", 8192 / sizeof(StackType_t), nullptr, 5,
+      g_sd_writer_stack, &g_sd_writer_tcb, 0);
+  if (g_sd_writer_task == nullptr) {
+    SerialPrintf("[OASIS] FATAL ERROR (SD) - Could not start SD writer task "
+                 "(static create failed, free heap %u bytes).\r\n",
+                 static_cast<unsigned>(esp_get_free_heap_size()));
     g_fault_sd = true;
   } else {
     while (!g_sd_writer_ready) {
@@ -464,7 +556,11 @@ void OASIS_Sample(bool drive_convst_pwm) {
     }
   }
   if (g_sd_writer_task == nullptr || g_fault_sd) {
-    SerialPrintln("[OASIS] FATAL ERROR (SD) - Could not start SD writer task.");
+    if (g_sd_writer_errno != 0) {
+      SerialPrintf("[OASIS] FATAL ERROR (SD) - Could not open data file "
+                   "(errno %d, free heap %u bytes).\r\n",
+                   g_sd_writer_errno, static_cast<unsigned>(esp_get_free_heap_size()));
+    }
     SetLedStateError();
     SoundFatalError();
     restore_convst_idle();

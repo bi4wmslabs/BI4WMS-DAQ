@@ -125,6 +125,9 @@ _T = {
     "btn.start": ("开始采集", "Start Data Acquisition"),
     "btn.abort": ("中止", "Abort"),
 
+    # ---------------- TCP 实时波形 ----------------
+    "live.group": ("实时波形 (TCP)", "Live Waveform (TCP)"),
+
     # ---------------- 忙等提示 ----------------
     "busy.connecting": ("正在连接设备…", "Connecting to device..."),
     "busy.reading_info": ("正在读取设备信息…", "Reading device info..."),

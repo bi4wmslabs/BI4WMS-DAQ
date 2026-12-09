@@ -119,6 +119,154 @@ void HandleTcpSampleQuery(int client_fd, const std::string& params_string) {
   ReleaseSamplingMutex();
 }
 
+// TCP live waveform stream: sample + record to TF card exactly like the
+// normal TCP acquisition, but also push decimated binary waveform frames to
+// the client while the ADC is converting. At the end the full .OASISraw file
+// is returned as an SCPI binary block so the host can still save H5/MAT.
+bool HandleTcpLiveStreamQuery(int client_fd, const std::string& params_string) {
+  if (!AcquireSamplingMutex()) {
+    const char* busy = "ERR: Sampling already active\n";
+    SendSocketAll(client_fd, busy, std::strlen(busy));
+    return false;
+  }
+
+  LoadSamplingParams();
+
+  oasis::core::TcpSampleRequest request{};
+  std::string error;
+  if (!oasis::core::ParseTcpSampleQuery(params_string, g_sampling_params, &request, &error)) {
+    request = oasis::core::TcpSampleRequest{};
+    if (!oasis::core::ParseTcpSampleQuery("", g_sampling_params, &request, &error)) {
+      const char* msg = "ERR: Could not resolve sampling parameters\n";
+      SendSocketAll(client_fd, msg, std::strlen(msg));
+      ReleaseSamplingMutex();
+      return false;
+    }
+  }
+
+  ApplySamplingParamsToRuntime(request.params);
+
+  if (request.has_filename) {
+    g_sample_filename = request.filename;
+  } else {
+    g_sample_filename = NextAvailableFilename("tcp_live_", g_tcp_sample_count);
+  }
+  if (request.has_filename &&
+      (PathExists(BuildSdPath(g_sample_filename, ".OASISmeta")) ||
+       PathExists(BuildSdPath(g_sample_filename, ".OASISraw")))) {
+    const char* msg = "ERR: File already exists. Choose another filename.\n";
+    SendSocketAll(client_fd, msg, std::strlen(msg));
+    ReleaseSamplingMutex();
+    return false;
+  }
+
+  // Frame-rate-optimal decimation: keep displayed points/frame <= cap while
+  // targeting kStreamTargetFps. <=8 kHz streams every sample; higher rates are
+  // decimated so WiFi stays well below its throughput ceiling.
+  const float fs = g_f_sample > 0.0f ? g_f_sample : request.params.f_sample;
+  int decim = static_cast<int>(std::ceil(
+      fs / (static_cast<float>(kStreamTargetFps) * kStreamMaxPointsPerFrame)));
+  if (decim < 1) {
+    decim = 1;
+  }
+  int points = static_cast<int>(
+      std::lround(fs / (decim * static_cast<float>(kStreamTargetFps))));
+  if (points < kStreamMinPointsPerFrame) {
+    points = kStreamMinPointsPerFrame;
+  }
+  if (points > kStreamMaxPointsPerFrame) {
+    points = kStreamMaxPointsPerFrame;
+  }
+
+  g_tcp_stream_decim = decim;
+  g_tcp_stream_points_per_frame = points;
+  g_tcp_stream_index = 0;
+  g_tcp_stream_page = 1;
+  g_tcp_stream_raw_counter = 0;
+  g_tcp_stream_packet_to_send = false;
+  g_tcp_stream_packet_len = 0;
+  g_tcp_stream_seq = 0;
+  g_tcp_stream_abort = false;
+
+  // Static sender task: no runtime heap, immune to the fragmentation that
+  // affects dynamic task creation on this PSRAM-less board.
+  TaskHandle_t sender = xTaskCreateStaticPinnedToCore(
+      TcpStreamSenderTask, "TcpStreamSender", 4096 / sizeof(StackType_t), nullptr, 4,
+      g_tcp_stream_sender_stack, &g_tcp_stream_sender_tcb, 0);
+  if (sender == nullptr) {
+    const char* msg = "ERR: Could not start stream sender\n";
+    SendSocketAll(client_fd, msg, std::strlen(msg));
+    ReleaseSamplingMutex();
+    return false;
+  }
+
+  g_tcp_stream_active = true;
+  SerialPrintf("[OASIS] TCP live stream: fs=%.0fHz decim=%d pts/frame=%d (~%dfps).\r\n",
+               static_cast<double>(fs), decim, points, kStreamTargetFps);
+  const char* status = "OASIS: Streaming...\n";
+  SendSocketAll(client_fd, status, std::strlen(status));
+
+  std::string distributed_error;
+  if (!PerformDistributedMasterSampleFromRuntime(g_sample_filename, &distributed_error)) {
+    std::string msg = "ERR: " + distributed_error + "\n";
+    SendSocketAll(client_fd, msg.data(), msg.size());
+    g_tcp_stream_active = false;
+    int guard = 0;
+    while (g_tcp_stream_packet_to_send && guard++ < 500) {
+      vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    ReleaseSamplingMutex();
+    return false;
+  }
+
+  // Drain any frame still buffered before ending the stream.
+  int guard = 0;
+  while (g_tcp_stream_packet_to_send && guard++ < 500) {
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+  g_tcp_stream_active = false;
+  vTaskDelay(pdMS_TO_TICKS(5));
+
+  if (!EnsureStorageMountedToApp("tcp-live-send")) {
+    const char* msg = "ERR: SD card not available for application access\n";
+    SendSocketAll(client_fd, msg, std::strlen(msg));
+    ReleaseSamplingMutex();
+    return false;
+  }
+
+  std::string data_path = BuildSdPath(g_sample_filename, ".OASISraw");
+  FILE* file = std::fopen(data_path.c_str(), "rb");
+  if (file == nullptr) {
+    const char* msg = "ERR: Could not open data file\n";
+    SendSocketAll(client_fd, msg, std::strlen(msg));
+    ReleaseSamplingMutex();
+    return false;
+  }
+
+  std::fseek(file, 0, SEEK_END);
+  long data_len = std::ftell(file);
+  std::fseek(file, 0, SEEK_SET);
+
+  std::string len_str = std::to_string(data_len);
+  std::string header = "#" + std::to_string(len_str.length()) + len_str;
+  SendSocketAll(client_fd, header.data(), header.size());
+
+  uint8_t buffer[512];
+  while (!std::feof(file)) {
+    size_t n = std::fread(buffer, 1, sizeof(buffer), file);
+    if (n > 0) {
+      SendSocketAll(client_fd, buffer, n);
+    }
+  }
+  std::fclose(file);
+  const char newline = '\n';
+  SendSocketAll(client_fd, &newline, 1);
+
+  RequestUsbStorageRefresh();
+  ReleaseSamplingMutex();
+  return true;
+}
+
 // Minimal legacy string responses kept for the stock 4.3.2 TCP API contract.
 // Everything else is delegated to HandleSerialCommand() so that WiFi clients
 // get the exact same device control surface as USB CDC clients.
@@ -147,6 +295,31 @@ bool HandleTcpCommandLine(int client_fd, const std::string& command) {
   // --- Acquisition: stream the .OASISraw file back as an SCPI binary block.
   // Accept the stock "ACQ:SAMPLE?<params>" plus newer GUI variants such as
   // "ACQ:SAMPLE:EVERY:<params>" / "ACQ:SAMPLE:<params>".
+  // --- Live waveform stream: binary frames during sampling + full file after.
+  // Distinct command prefix so stock ACQ:SAMPLE? and the entire official
+  // serial command set remain byte-for-byte compatible.
+  bool is_live_stream = (command.rfind("ACQ:STREAM?", 0) == 0);
+  if (!is_live_stream && command.rfind("ACQ:STREAM:", 0) == 0) {
+    is_live_stream = true;
+  }
+  if (is_live_stream) {
+    SetLedStateArmed();
+    SoundArmed();
+    std::string params;
+    std::size_t mark = command.find('?');
+    if (mark == std::string::npos || mark + 1 >= command.size()) {
+      mark = command.find(':');
+    }
+    if (mark != std::string::npos && mark + 1 < command.size()) {
+      params = Trim(command.substr(mark + 1));
+      if (params.rfind("EVERY:", 0) == 0) {
+        params = Trim(params.substr(6));
+      }
+    }
+    HandleTcpLiveStreamQuery(client_fd, params);
+    return true;
+  }
+
   bool is_sample = (command.rfind("ACQ:SAMPLE?", 0) == 0);
   if (!is_sample && command.rfind("ACQ:SAMPLE:", 0) == 0) {
     is_sample = true;

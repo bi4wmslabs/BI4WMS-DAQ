@@ -34,7 +34,9 @@ from ..utils.acquisition import AcquisitionThread, BoardCommandThread
 from ..utils.i18n import tr, translate_api_log
 from ..utils.multiboard import default_filename
 from ..utils.resources import board_image_path, logo_path
+from ..utils.tcp_live import TcpLiveStreamThread
 from .data_plot_dialog import DataPlotDialog
+from .live_plot import LivePlotWidget
 
 # Sample rates the firmware's CONVST clock can generate exactly (2^a * 5^b Hz);
 # other rates are silently quantized by the LEDC divider, so the GUI only
@@ -392,6 +394,17 @@ class BoardTab(QWidget):
             ctrl_layout.addWidget(self.abort_btn)
             control_layout.addLayout(ctrl_layout)
 
+        # Live waveform panel (TCP only): populated during ACQ:STREAM? samples.
+        self.live_group = self._reg(QGroupBox(), "live.group", "setTitle")
+        live_box = QVBoxLayout()
+        live_box.setContentsMargins(2, 2, 2, 2)
+        self.live_plot = LivePlotWidget()
+        self._live_plot_ref = self.live_plot
+        live_box.addWidget(self.live_plot)
+        self.live_group.setLayout(live_box)
+        self.live_group.setVisible(False)
+        main_layout.addWidget(self.live_group, 1)
+
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.setMinimumHeight(100)
@@ -401,6 +414,8 @@ class BoardTab(QWidget):
         control_panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         main_layout.addWidget(control_panel)
         main_layout.addWidget(self.log, 1)
+        if self.mode != "tcp":
+            self.live_group.hide()
 
         self.setLayout(main_layout)
 
@@ -709,9 +724,88 @@ class BoardTab(QWidget):
                 self._log("warn", "log.multi_skip_tcp", ip=tab.ip, port=tab.tcp_port)
         return ports
 
+    def _build_tcp_stream_params(self) -> str:
+        """Compose the 13-token SCPI parameter string for ACQ:STREAM?."""
+        board = self.board
+        t_sample = float(board.t_sample)
+        f_sample = int(board.f_sample)
+        trigger_level = float(board.trigger_level) if board.trigger_mode else 0.0
+        sync_mode = int(board.sync_mode)
+        voltage_ids = [
+            int(OasisBoard.VOLTAGE_RANGE_ID[float(v)]) for v in board.voltage_range
+        ]
+        oversampling = int(board.oversampling)
+        parts = [str(t_sample), str(f_sample), str(trigger_level), str(sync_mode)]
+        parts.extend(str(v) for v in voltage_ids)
+        parts.append(str(oversampling))
+        return ",".join(parts)
+
+    def _start_tcp_live_acquisition(self) -> None:
+        if not self.ip:
+            QMessageBox.warning(self, tr("msg.no_port_title"), tr("msg.no_port_text"))
+            return
+        params = self._build_tcp_stream_params()
+        plot = getattr(self, "_live_plot_ref", None)
+        if plot is not None:
+            plot.reset()
+
+        show_live = self.show_plot_cb.isChecked()
+        self.live_group.setVisible(show_live)
+
+        self.tcp_live_thread = TcpLiveStreamThread(
+            self.ip,
+            self.tcp_port,
+            params,
+            self.board.voltage_range,
+            self.board.bits_per_sample,
+        )
+        self.tcp_live_thread.frame.connect(self._on_live_frame)
+        self.tcp_live_thread.log.connect(self._append_log)
+        self.tcp_live_thread.progress.connect(
+            lambda value: self._log("progress", "log.progress", value=value)
+        )
+        self.tcp_live_thread.failed.connect(self._on_tcp_live_failed)
+        self.tcp_live_thread.finished_ok.connect(self._on_tcp_live_done)
+        self.start_btn.setEnabled(False)
+        self.abort_btn.setEnabled(True)
+        self.tcp_live_thread.start()
+
+    def _on_live_frame(self, frame: dict) -> None:
+        plot = getattr(self, "_live_plot_ref", None)
+        if plot is not None:
+            plot.append_frame(frame)
+
+    def _on_tcp_live_failed(self, message: str) -> None:
+        self.start_btn.setEnabled(True)
+        self.abort_btn.setEnabled(False)
+        self._log("error", "log.acq_failed")
+        self._append_log(f"[LIVE] {message}")
+        QMessageBox.critical(self, tr("msg.save_error"), message)
+
+    def _on_tcp_live_done(self, worker) -> None:
+        self.start_btn.setEnabled(True)
+        self.abort_btn.setEnabled(False)
+        if worker.full_data is None:
+            self._log("gui", "log.acq_failed")
+            return
+        self.board.OASISData = worker.full_data
+        self.board.t = np.arange(
+            0, worker.full_data.shape[1], 1 / float(self.board.f_sample)
+        )
+        self.data_loaded = True
+        self._log("gui", "log.acq_done")
+        if self.save_h5_cb.isChecked():
+            self.save_data_dialog(fmt="h5")
+        if self.save_mat_cb.isChecked():
+            self.save_data_dialog(fmt="mat")
+
     def start_acquisition(self) -> None:
         self._log("gui", "log.acq_starting")
         self.update_board_parameters()
+
+        if self.mode == "tcp":
+            self._start_tcp_live_acquisition()
+            return
 
         additional_ports = self._additional_board_ports()
         custom_filename = None

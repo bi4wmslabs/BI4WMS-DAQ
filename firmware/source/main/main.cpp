@@ -230,6 +230,17 @@ volatile int32_t g_trigger_level_code = 0;
 volatile bool g_sd_writer_ready = false;
 TaskHandle_t g_sd_writer_task = nullptr;
 
+// Static allocation for the SD writer task. This board has no PSRAM and the
+// internal heap is tight (~58 KB free at boot). HTTP (20 KB stack), TCP (8 KB)
+// and the WiFi driver are created at boot while the heap is still fresh; by
+// acquisition time the heap can be fragmented enough that a dynamic 8 KB
+// xTaskCreate for the SD writer fails, which surfaced as
+// "FATAL ERROR (SD) - Could not start SD writer task" on every capture mode.
+// A compile-time static stack/TCB removes that runtime heap dependency.
+StaticTask_t g_sd_writer_tcb;
+StackType_t g_sd_writer_stack[8192 / sizeof(StackType_t)];
+volatile int g_sd_writer_errno = 0;  // errno from fopen() failure, for diagnostics
+
 volatile bool g_live_stream_active = false;
 volatile bool g_live_abort_requested = false;
 volatile bool g_live_packet_to_send = false;
@@ -240,6 +251,36 @@ volatile uint8_t g_channel_overload_mask = 0;
 TaskHandle_t g_live_sender_task = nullptr;
 uint16_t g_live_refresh_ms = 200;
 uint16_t g_live_chunk_samples = 20;
+
+// --- TCP live waveform stream (binary frames, parallel to SD recording) ---
+// A read-only tap on the sampling ISR: every kStreamDecim-th conversion is
+// copied into a small static double buffer and pushed to the active TCP client
+// at a bounded frame rate (kStreamTargetFps). The SD writer path is untouched.
+// All state is static so no runtime heap is needed for the sender task.
+constexpr int kStreamMaxPointsPerFrame = 512;   // upper bound of points/frame
+constexpr int kStreamTargetFps = 30;            // display frames per second
+constexpr int kStreamMinPointsPerFrame = 16;    // lower bound (very low fs)
+constexpr int kStreamHeaderBytes = 16;          // 4 magic + 2 n + 2 decim + 4 fs + 4 seq
+
+volatile bool g_tcp_stream_active = false;
+volatile bool g_tcp_stream_abort = false;
+volatile int g_tcp_stream_decim = 1;
+volatile int g_tcp_stream_points_per_frame = 64;
+volatile int g_tcp_stream_raw_counter = 0;
+volatile int g_tcp_stream_index = 0;
+volatile int g_tcp_stream_page = 1;
+volatile bool g_tcp_stream_packet_to_send = false;
+volatile int g_tcp_stream_packet_len = 0;
+volatile uint32_t g_tcp_stream_seq = 0;
+static SemaphoreHandle_t g_tcp_stream_send_mutex = nullptr;
+static StaticSemaphore_t g_tcp_stream_send_mutex_buf;
+// Defined in oasis_network_runtime.ipp (included later); needed by the sender.
+void SendSocketAll(int socket_fd, const void* data, size_t len);
+
+constexpr uint8_t kStreamMagic0 = 0x4F;  // 'O'
+constexpr uint8_t kStreamMagic1 = 0x53;  // 'S'
+constexpr uint8_t kStreamMagic2 = 0x4C;  // 'L'
+constexpr uint8_t kStreamMagic3 = 0x56;  // 'V'
 
 volatile int g_sample_count = 0;
 float g_f_sample = g_sampling_params.f_sample;
@@ -282,6 +323,12 @@ DRAM_ATTR uint8_t g_oasis_cache_b[kCacheSize * kBytesPerSample];
 DRAM_ATTR uint8_t g_oasis_cache_pre[kPreCacheSize * kBytesPerSample];
 DRAM_ATTR uint8_t g_live_cache_a[kLiveCacheSize * kBytesPerSample];
 DRAM_ATTR uint8_t g_live_cache_b[kLiveCacheSize * kBytesPerSample];
+// Static double buffer for TCP live frames. 512 * 18 = 9216 bytes each, 18 KB
+// total in DRAM. Sized for kStreamMaxPointsPerFrame so any decimation fits.
+DRAM_ATTR uint8_t g_tcp_stream_cache_a[kStreamMaxPointsPerFrame * kBytesPerSample];
+DRAM_ATTR uint8_t g_tcp_stream_cache_b[kStreamMaxPointsPerFrame * kBytesPerSample];
+StaticTask_t g_tcp_stream_sender_tcb;
+StackType_t g_tcp_stream_sender_stack[4096 / sizeof(StackType_t)];
 
 int g_cache_page = 1;
 int g_cache_index = 0;
@@ -490,6 +537,7 @@ void Setup() {
   g_serial_mutex = xSemaphoreCreateMutex();
   g_sampling_mutex = xSemaphoreCreateMutex();
   g_storage_mutex = xSemaphoreCreateMutex();
+  g_tcp_stream_send_mutex = xSemaphoreCreateMutexStatic(&g_tcp_stream_send_mutex_buf);
   g_ready_indicated.store(false, std::memory_order_release);
 
   esp_err_t err = nvs_flash_init();
