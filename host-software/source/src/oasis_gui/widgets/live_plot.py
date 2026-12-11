@@ -26,6 +26,9 @@ class LivePlotWidget(pg.GraphicsLayoutWidget):
         self._curves: list = []
         self._x = np.array([], dtype=float)
         self._y = [np.array([], dtype=float) for _ in range(8)]
+        # Tight vertical spacing: eight stacked plots must share a limited
+        # panel height, so keep inter-plot gaps minimal.
+        self.ci.layout.setSpacing(1)
         for ch in range(8):
             plot = self.addPlot(row=ch, col=0)
             plot.setLabel("left", f"CH{ch + 1}")
@@ -64,7 +67,14 @@ class LivePlotWidget(pg.GraphicsLayoutWidget):
         if self._x.size:
             for ch in range(8):
                 y = self._y[ch]
-                span = max(float(np.ptp(y)) * 0.1, 0.02)
-                mid = (float(y.min()) + float(y.max())) / 2.0
-                self._plots[ch].setYRange(mid - span, mid + span, padding=0.0)
+                if y.size == 0:
+                    continue
+                lo = float(y.min())
+                hi = float(y.max())
+                mid = (lo + hi) / 2.0
+                # Visible height must cover the full peak-to-peak span plus a
+                # small margin. Using 10% of ptp here clipped ~80% of the
+                # waveform and made every channel look like a flat line.
+                half = max((hi - lo) * 0.6, 1e-3)
+                self._plots[ch].setYRange(mid - half, mid + half, padding=0.0)
             self._plots[7].setXRange(float(self._x[0]), float(self._x[-1]), padding=0.0)

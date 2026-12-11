@@ -69,31 +69,32 @@ class TcpLiveStreamThread(QThread):
 
     def __init__(
         self,
-        ip: str,
-        port: int,
+        sock: socket.socket,
         params: str,
         voltage_range,
         bits_per_sample: int = 18,
         parent=None,
     ):
         super().__init__(parent)
-        self.ip = ip
-        self.port = port
+        # Reuse the GUI's already-established TCP connection (board.sock).
+        # The firmware TCP server is single-client and processes one socket in
+        # a blocking recv loop; opening a second connection would never be
+        # accepted, so the stream command would time out.
+        self._sock = sock
         self.params = params
         self.voltage_range = list(voltage_range)
         self.bits_per_sample = int(bits_per_sample)
         self.full_data: Optional[np.ndarray] = None
         self.t: Optional[np.ndarray] = None
-        self._sock: Optional[socket.socket] = None
+        self._close_sock = False  # caller owns the socket; do not close it
+        self._old_timeout = None
         self._abort = False
 
     def abort(self) -> None:
         self._abort = True
-        try:
-            if self._sock is not None:
-                self._sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        # Do not shutdown() the shared board socket: the GUI reuses it for
+        # subsequent commands. The reader loop checks _abort on each frame;
+        # a 30 s socket timeout bounds the worst case.
 
     def _recv_exact(self, n: int) -> bytes:
         buf = bytearray()
@@ -109,10 +110,17 @@ class TcpLiveStreamThread(QThread):
             self._run_impl()
         except Exception as exc:  # pragma: no cover - safety net
             self.failed.emit(str(exc))
+        finally:
+            # Restore the shared socket's original timeout for later commands.
+            if self._sock is not None and self._old_timeout is not None:
+                try:
+                    self._sock.settimeout(self._old_timeout)
+                except OSError:
+                    pass
 
     def _run_impl(self) -> None:
-        self.log.emit("[LIVE] Connecting for live stream...")
-        self._sock = socket.create_connection((self.ip, self.port), timeout=10)
+        self.log.emit("[LIVE] Using existing device connection...")
+        self._old_timeout = self._sock.gettimeout()
         self._sock.settimeout(30)
         cmd = f"ACQ:STREAM?{self.params}\n" if self.params else "ACQ:STREAM?\n"
         self._sock.sendall(cmd.encode("utf-8"))
@@ -137,12 +145,8 @@ class TcpLiveStreamThread(QThread):
             if len(header) > 512:
                 header = bytearray()
 
-        # Binary waveform frames until the SCPI binary block (#<len>...) begins.
-        # Firmware log lines are mirrored onto this same socket, so resynchronise
-        # on the 4-byte magic instead of assuming frame-aligned reads.
         t0 = 0
         buf = bytearray()
-        saw_block = False
 
         def fill(need: int) -> None:
             while len(buf) < need:
@@ -151,6 +155,24 @@ class TcpLiveStreamThread(QThread):
                     raise ConnectionError("TCP connection closed during stream")
                 buf.extend(chunk)
 
+        def take(n: int) -> bytes:
+            while len(buf) < n:
+                chunk = self._sock.recv(65536)
+                if not chunk:
+                    raise ConnectionError("TCP connection closed during data block")
+                buf.extend(chunk)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        # Binary waveform frames until the SCPI binary block (#<len>...) starts.
+        # The firmware mirrors its SerialPrintf log lines onto this same socket,
+        # so log text, waveform frames and finally the trailing data block all
+        # share one byte stream. Advance conservatively, ONE byte at a time:
+        # never bulk-drop the buffer, because that used to swallow the incoming
+        # data block header (and its payload), leaving recv() to block until the
+        # 30 s timeout.
+        saw_block = False
         while not saw_block and not self._abort:
             fill(1)
             if buf[0] == ord("#"):
@@ -159,21 +181,27 @@ class TcpLiveStreamThread(QThread):
                 break
             magic_at = buf.find(MAGIC)
             if magic_at < 0:
-                # Keep only a small tail so a split magic can still be found.
-                if len(buf) > len(MAGIC):
-                    del buf[: -(len(MAGIC) - 1)]
-                fill(len(MAGIC))
+                # No complete magic in the buffer. Keep a byte that might be
+                # the start of a split magic; drop every other byte singly so
+                # an upcoming '#' (data block) can never be discarded.
+                if buf[0] == MAGIC[0]:
+                    fill(len(MAGIC))
+                    if bytes(buf[: len(MAGIC)]) != MAGIC:
+                        del buf[0]
+                else:
+                    del buf[0]
                 continue
             if magic_at > 0:
-                del buf[:magic_at]
-            fill(HEADER_BYTES)
-            n, decim, fs, seq = struct.unpack("<HHfI", bytes(buf[4:HEADER_BYTES]))
-            del buf[:HEADER_BYTES]
+                del buf[:magic_at]  # drop log/garbage bytes before the magic
+            del buf[: len(MAGIC)]  # consume magic
+            fill(HEADER_BYTES - len(MAGIC))
+            n, decim, fs, seq = struct.unpack(
+                "<HHfI", bytes(buf[: HEADER_BYTES - len(MAGIC)])
+            )
+            del buf[: HEADER_BYTES - len(MAGIC)]
             if n <= 0 or n > 4096:
                 continue
-            fill(n * BYTES_PER_SAMPLE)
-            payload = bytes(buf[: n * BYTES_PER_SAMPLE])
-            del buf[: n * BYTES_PER_SAMPLE]
+            payload = take(n * BYTES_PER_SAMPLE)
             data = decode_payload(payload, n, self.voltage_range, self.bits_per_sample)
             time_axis = (t0 + np.arange(n) * decim) / fs if fs > 0 else np.arange(n)
             t0 += n * decim
@@ -187,16 +215,6 @@ class TcpLiveStreamThread(QThread):
 
         # SCPI binary block: #<numDigits><dataLen><bytes>\n. Any bytes left in
         # buf precede the digits.
-        def take(n: int) -> bytes:
-            while len(buf) < n:
-                chunk = self._sock.recv(65536)
-                if not chunk:
-                    raise ConnectionError("TCP connection closed during data block")
-                buf.extend(chunk)
-            out = bytes(buf[:n])
-            del buf[:n]
-            return out
-
         digits = int(take(1).decode("ascii"))
         data_len = int(take(digits).decode("ascii"))
         self.log.emit(f"[LIVE] Receiving full capture ({data_len} bytes)...")

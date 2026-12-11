@@ -403,7 +403,10 @@ class BoardTab(QWidget):
         live_box.addWidget(self.live_plot)
         self.live_group.setLayout(live_box)
         self.live_group.setVisible(False)
-        main_layout.addWidget(self.live_group, 1)
+        # 8 stacked channel plots need real height to be readable. Give the
+        # waveform area 3x the log area's stretch and a sensible minimum.
+        self.live_group.setMinimumHeight(360)
+        main_layout.addWidget(self.live_group, 3)
 
         self.log = QTextEdit()
         self.log.setReadOnly(True)
@@ -744,6 +747,12 @@ class BoardTab(QWidget):
         if not self.ip:
             QMessageBox.warning(self, tr("msg.no_port_title"), tr("msg.no_port_text"))
             return
+        # The firmware TCP server is single-client: it only serves the socket
+        # the GUI already opened (board.sock). A fresh connection would never
+        # be accepted, so reuse the existing one instead of creating another.
+        if not getattr(self.board, "connected", False) or getattr(self.board, "sock", None) is None:
+            QMessageBox.warning(self, tr("msg.no_port_title"), tr("msg.no_port_text"))
+            return
         params = self._build_tcp_stream_params()
         plot = getattr(self, "_live_plot_ref", None)
         if plot is not None:
@@ -753,8 +762,7 @@ class BoardTab(QWidget):
         self.live_group.setVisible(show_live)
 
         self.tcp_live_thread = TcpLiveStreamThread(
-            self.ip,
-            self.tcp_port,
+            self.board.sock,
             params,
             self.board.voltage_range,
             self.board.bits_per_sample,

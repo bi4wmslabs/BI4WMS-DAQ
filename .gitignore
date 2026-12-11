@@ -17,3 +17,8 @@ dist/
 # ESP-IDF local build artifacts (source archives are provided as zip)
 firmware/source/build/
 firmware/source/sdkconfig.local
+
+# Host GUI PyInstaller staging & local backups (exe is shipped in 交付/, not here)
+host-software/source/gui_build/
+.tmp_pre_*/
+*.tmp
