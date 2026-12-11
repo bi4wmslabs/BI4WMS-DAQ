@@ -86,6 +86,7 @@ class TcpLiveStreamThread(QThread):
         self.bits_per_sample = int(bits_per_sample)
         self.full_data: Optional[np.ndarray] = None
         self.t: Optional[np.ndarray] = None
+        self.frame_count = 0
         self._close_sock = False  # caller owns the socket; do not close it
         self._old_timeout = None
         self._abort = False
@@ -205,6 +206,12 @@ class TcpLiveStreamThread(QThread):
             data = decode_payload(payload, n, self.voltage_range, self.bits_per_sample)
             time_axis = (t0 + np.arange(n) * decim) / fs if fs > 0 else np.arange(n)
             t0 += n * decim
+            self.frame_count += 1
+            if self.frame_count == 1 or self.frame_count % 30 == 0:
+                self.log.emit(
+                    f"[LIVE] frame #{self.frame_count}: n={n} decim={decim} "
+                    f"fs={fs:.1f} seq={seq}"
+                )
             self.frame.emit(
                 {"time": time_axis, "data": data, "decim": decim, "fs": fs, "seq": seq}
             )
@@ -231,5 +238,6 @@ class TcpLiveStreamThread(QThread):
         # it is set on the board object from its configured parameters.
         self.t = None
         self.progress.emit(100)
+        self.log.emit(f"[LIVE] Received {self.frame_count} waveform frames.")
         self.log.emit("[LIVE] Acquisition finished.")
         self.finished_ok.emit(self)
